@@ -1,4 +1,5 @@
 import { DistributedJob, JobDbEntry, Scheduler } from '../src';
+import { staleLockFilter } from '../src/distributedJob';
 import { sleep } from '../src/helpers';
 import { poll, waitUntilJob } from './_helpers';
 import { deepEqual } from 'fast-equals';
@@ -465,4 +466,35 @@ test('add scheduler later', async (t) => {
   t.scheduler.addJob(job);
 
   expect(await job.executeAndAwait()).toBe(42);
+});
+
+test('releases stale locks', async (t) => {
+  const collection = t.scheduler.collection!;
+  await collection.insertOne({
+    _id: 'stale',
+    jobId: 'job0',
+    isScheduled: false,
+    state: 'planned',
+    lock: new Date(Date.now() - 60_000),
+    nextRun: new Date(),
+    finishedOn: null,
+    attempt: 0,
+    data: undefined,
+    history: [],
+  });
+
+  const job = t.scheduler.addJob('job0', () => 42, { lockCheckInterval: 10 });
+
+  await expect(job.await('stale')).resolves.toBe(42);
+});
+
+test('stale lock check uses an index', async (t) => {
+  const collection = t.scheduler.collection!;
+  await collection.createIndexes(t.scheduler.getIndexSpecs());
+
+  const explain = await collection.find(staleLockFilter('job0', new Date())).explain('queryPlanner');
+  const plan = JSON.stringify(explain.queryPlanner.winningPlan);
+
+  expect(plan).toContain('IXSCAN');
+  expect(plan).not.toContain('COLLSCAN');
 });

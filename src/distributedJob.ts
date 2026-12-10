@@ -17,6 +17,11 @@ import { nanoid } from 'nanoid';
 import assert from 'node:assert';
 import { createQueue, type Queue } from 'schummar-queue';
 
+// Locks are only held while a job is planned. Including the state lets the partial indexes apply; without it, every check is a full collection scan.
+export function staleLockFilter(jobId: string, threshold: Date): Filter<JobDbEntry<any, any, any>> {
+  return { jobId, state: 'planned', lock: { $lt: threshold } };
+}
+
 export class DistributedJob<Data = undefined, Result = undefined, Progress = number> {
   static DEFAULT_MAX_PARALLEL = 1;
 
@@ -284,7 +289,7 @@ export class DistributedJob<Data = undefined, Result = undefined, Progress = num
       if (this.options.scheduler?.collection) {
         try {
           const threshold = new Date(Date.now() - this.options.lockDuration);
-          const res = await this.collection.updateMany({ jobId: this.options.jobId, lock: { $lt: threshold } }, { $set: { lock: null } });
+          const res = await this.collection.updateMany(staleLockFilter(this.options.jobId, threshold), { $set: { lock: null } });
           if (res.modifiedCount) this.options.log?.('info', this.label, 'Unlocked jobs:', res.modifiedCount);
         } catch (e) {
           this.options.log?.('warn', this.label, 'Failed to check locks:', e);
