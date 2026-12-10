@@ -110,10 +110,6 @@ export class Scheduler {
               key: { finishedOn: 1 },
               partialFilterExpression: { finishedOn: { $type: 'date' } },
             },
-            {
-              key: { state: 1 },
-              partialFilterExpression: { state: 'error', finishedOn: null },
-            },
           ]
         : []),
     ];
@@ -123,22 +119,11 @@ export class Scheduler {
     if (!this.collection) throw Error('No db set up!');
     if (!this.options.cleanup) return 0;
 
-    await this.backfillFinishedOn();
-
     const { maxAge, states = ['completed', 'error'] } = this.options.cleanup;
     const res = await this.collection.deleteMany(cleanupFilter(new Date(Date.now() - maxAge), states));
 
     if (res.deletedCount) this.options.log('info', this.label, 'Cleaned up executions:', res.deletedCount);
     return res.deletedCount;
-  }
-
-  // Older versions left finishedOn null on failed executions.
-  private async backfillFinishedOn() {
-    const res = await this.collection!.updateMany({ state: 'error', finishedOn: null }, [
-      { $set: { finishedOn: { $ifNull: [{ $toDate: { $toLong: { $last: '$history.t' } } }, '$nextRun'] } } },
-    ]);
-
-    if (res.modifiedCount) this.options.log('info', this.label, 'Backfilled finishedOn on failed executions:', res.modifiedCount);
   }
 
   private scheduleCleanup(delay = 0) {

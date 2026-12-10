@@ -591,32 +591,3 @@ test('cleanup uses an index', async (t) => {
   expect(plan).toContain('IXSCAN');
   expect(plan).not.toContain('COLLSCAN');
 });
-
-test('cleanup backfills finishedOn on old failed executions', async (t) => {
-  const collection = t.scheduler.collection!;
-  const scheduler = new Scheduler({ client, collection, log: () => undefined, cleanup: { maxAge: 60_000 } });
-  const recent = Date.now() - 1000;
-
-  await collection.insertMany([
-    { ...finishedExecution('oldError', 'error', null), history: [{ t: 0, attempt: 0, event: 'error' }] },
-    { ...finishedExecution('noHistory', 'error', null), history: undefined as never },
-    { ...finishedExecution('recentError', 'error', null), history: [{ t: recent, attempt: 0, event: 'error' }] },
-  ]);
-
-  expect(await scheduler.cleanup()).toBe(2);
-
-  const remaining = await collection.findOne({ _id: 'recentError' });
-  expect(remaining?.finishedOn).toEqual(new Date(recent));
-});
-
-test('finishedOn backfill uses an index', async (t) => {
-  const collection = t.scheduler.collection!;
-  const scheduler = new Scheduler({ client, collection, createIndexes: false, cleanup: { maxAge: 0 } });
-  await collection.createIndexes(scheduler.getIndexSpecs());
-
-  const explain = await collection.find({ state: 'error', finishedOn: null }).explain('queryPlanner');
-  const plan = JSON.stringify(explain.queryPlanner.winningPlan);
-
-  expect(plan).toContain('IXSCAN');
-  expect(plan).not.toContain('COLLSCAN');
-});

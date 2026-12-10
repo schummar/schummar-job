@@ -50,7 +50,11 @@ export interface SchedulerOptions {
 }
 
 export interface CleanupOptions {
-  /** Delete executions that finished more than this many milliseconds ago. */
+  /**
+   * Delete executions that finished more than this many milliseconds ago.
+   * Executions that failed before finishedOn was set on failure have none and are never deleted. Backfill them once with
+   * `updateMany({ state: 'error', finishedOn: null }, [{ $set: { finishedOn: '$nextRun' } }])`.
+   */
   maxAge: number;
   /** Milliseconds between sweeps. Defaults to one hour. */
   interval?: number;
