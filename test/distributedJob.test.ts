@@ -608,3 +608,15 @@ test('cleanup backfills finishedOn on old failed executions', async (t) => {
   const remaining = await collection.findOne({ _id: 'recentError' });
   expect(remaining?.finishedOn).toEqual(new Date(recent));
 });
+
+test('finishedOn backfill uses an index', async (t) => {
+  const collection = t.scheduler.collection!;
+  const scheduler = new Scheduler({ client, collection, createIndexes: false, cleanup: { maxAge: 0 } });
+  await collection.createIndexes(scheduler.getIndexSpecs());
+
+  const explain = await collection.find({ state: 'error', finishedOn: null }).explain('queryPlanner');
+  const plan = JSON.stringify(explain.queryPlanner.winningPlan);
+
+  expect(plan).toContain('IXSCAN');
+  expect(plan).not.toContain('COLLSCAN');
+});
