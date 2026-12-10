@@ -1,5 +1,6 @@
-import { Schedule } from './types';
+import type { JobDbEntry, Schedule } from './types';
 import { parseCronExpression } from 'cron-schedule';
+import type { Filter } from 'mongodb';
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -35,3 +36,8 @@ export const calcNextRun = (schedule: Schedule, lastRun = new Date()): Date => {
 
   return new Date(t);
 };
+
+// $type matches the index's partial filter; MongoDB can't infer it from $lt alone.
+export function cleanupFilter(threshold: Date, states: ('completed' | 'error')[]): Filter<JobDbEntry<any, any, any>> {
+  return { finishedOn: { $type: 'date', $lt: threshold }, state: { $in: states } };
+}

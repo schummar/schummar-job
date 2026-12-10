@@ -416,6 +416,7 @@ export class DistributedJob<Data = undefined, Result = undefined, Progress = num
             attempt: shouldRetry ? job.attempt + 1 : job.attempt,
             progress: 0,
             state: shouldRetry ? 'planned' : 'error',
+            finishedOn: shouldRetry ? null : new Date(),
             error: errorString,
           });
 
