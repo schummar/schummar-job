@@ -45,6 +45,21 @@ export interface SchedulerOptions {
   log: (level: LogLevel, ...args: Parameters<(typeof console)['log']>) => void;
   forwardJobLogs: boolean;
   createIndexes: boolean;
+  /** Periodically delete finished executions. Off unless set. */
+  cleanup?: CleanupOptions;
+}
+
+export interface CleanupOptions {
+  /**
+   * Delete executions that finished more than this many milliseconds ago.
+   * Executions that failed before finishedOn was set on failure have none and are never deleted. Backfill them once with
+   * `updateMany({ state: 'error', finishedOn: null }, [{ $set: { finishedOn: '$nextRun' } }])`.
+   */
+  maxAge: number;
+  /** Milliseconds between sweeps. Defaults to one hour. */
+  interval?: number;
+  /** Which final states to delete. Defaults to both. */
+  states?: ('completed' | 'error')[];
 }
 
 export interface LocalJobImplementation<Data, Result> {

@@ -1,5 +1,6 @@
 import { DistributedJob, JobDbEntry, Scheduler } from '../src';
-import { sleep } from '../src/helpers';
+import { staleLockFilter } from '../src/distributedJob';
+import { cleanupFilter, sleep } from '../src/helpers';
 import { poll, waitUntilJob } from './_helpers';
 import { deepEqual } from 'fast-equals';
 import { MongoClient } from 'mongodb';
@@ -465,4 +466,128 @@ test('add scheduler later', async (t) => {
   t.scheduler.addJob(job);
 
   expect(await job.executeAndAwait()).toBe(42);
+});
+
+test('releases stale locks', async (t) => {
+  const collection = t.scheduler.collection!;
+  await collection.insertOne({
+    _id: 'stale',
+    jobId: 'job0',
+    isScheduled: false,
+    state: 'planned',
+    lock: new Date(Date.now() - 60_000),
+    nextRun: new Date(),
+    finishedOn: null,
+    attempt: 0,
+    data: undefined,
+    history: [],
+  });
+
+  const job = t.scheduler.addJob('job0', () => 42, { lockCheckInterval: 10 });
+
+  await expect(job.await('stale')).resolves.toBe(42);
+});
+
+test('stale lock check uses an index', async (t) => {
+  const collection = t.scheduler.collection!;
+  await collection.createIndexes(t.scheduler.getIndexSpecs());
+
+  const explain = await collection.find(staleLockFilter('job0', new Date())).explain('queryPlanner');
+  const plan = JSON.stringify(explain.queryPlanner.winningPlan);
+
+  expect(plan).toContain('IXSCAN');
+  expect(plan).not.toContain('COLLSCAN');
+});
+
+test('failed jobs get finishedOn', async (t) => {
+  const job = t.scheduler.addJob(
+    'job0',
+    () => {
+      throw Error('testerror');
+    },
+    { retryCount: 0 },
+  );
+
+  const id = await job.execute();
+  await expect(job.await(id)).rejects.toThrow('testerror');
+
+  const execution = await job.getExecution(id);
+  expect(execution?.finishedOn).toBeInstanceOf(Date);
+});
+
+function finishedExecution(_id: string, state: 'completed' | 'error' | 'planned', finishedOn: Date | null): JobDbEntry<any, any, any> {
+  return {
+    _id,
+    jobId: 'job0',
+    isScheduled: false,
+    state,
+    lock: null,
+    nextRun: new Date(0),
+    finishedOn,
+    attempt: 0,
+    data: undefined,
+    history: [],
+    ...(state === 'completed' && { result: null }),
+    ...(state === 'error' && { error: 'testerror' }),
+  } as JobDbEntry<any, any, any>;
+}
+
+test('cleanup is off by default', async (t) => {
+  const collection = t.scheduler.collection!;
+  await collection.insertOne(finishedExecution('old', 'completed', new Date(0)));
+
+  t.scheduler.addJob('job0', () => undefined);
+  await sleep(100);
+
+  expect(await t.scheduler.cleanup()).toBe(0);
+  expect(await collection.countDocuments()).toBe(1);
+  expect(JSON.stringify(t.scheduler.getIndexSpecs())).not.toContain('finishedOn');
+});
+
+test('cleanup sweep', async (t) => {
+  const collection = t.scheduler.collection!;
+  const scheduler = new Scheduler({ client, collection, log: () => undefined, cleanup: { maxAge: 60_000, interval: 50 } });
+  const old = new Date(Date.now() - 120_000);
+
+  await collection.insertMany([
+    finishedExecution('oldCompleted', 'completed', old),
+    finishedExecution('oldError', 'error', old),
+    finishedExecution('recent', 'completed', new Date()),
+    finishedExecution('planned', 'planned', null),
+  ]);
+
+  scheduler.addJob('job0');
+
+  try {
+    await poll(async () => (await collection.countDocuments()) === 2, 2000);
+    await collection.insertOne(finishedExecution('later', 'error', old));
+    await poll(async () => !(await collection.findOne({ _id: 'later' })), 2000);
+
+    const remaining = await collection.find().toArray();
+    expect(remaining.map((x) => x._id).sort()).toEqual(['planned', 'recent']);
+  } finally {
+    await scheduler.shutdown();
+  }
+});
+
+test('cleanup respects states', async (t) => {
+  const collection = t.scheduler.collection!;
+  const scheduler = new Scheduler({ client, collection, log: () => undefined, cleanup: { maxAge: 0, states: ['completed'] } });
+
+  await collection.insertMany([finishedExecution('completed', 'completed', new Date(0)), finishedExecution('error', 'error', new Date(0))]);
+
+  expect(await scheduler.cleanup()).toBe(1);
+  expect(await collection.findOne({ _id: 'error' })).toBeTruthy();
+});
+
+test('cleanup uses an index', async (t) => {
+  const collection = t.scheduler.collection!;
+  const scheduler = new Scheduler({ client, collection, createIndexes: false, cleanup: { maxAge: 0 } });
+  await collection.createIndexes(scheduler.getIndexSpecs());
+
+  const explain = await collection.find(cleanupFilter(new Date(), ['completed', 'error'])).explain('queryPlanner');
+  const plan = JSON.stringify(explain.queryPlanner.winningPlan);
+
+  expect(plan).toContain('IXSCAN');
+  expect(plan).not.toContain('COLLSCAN');
 });

@@ -1,5 +1,5 @@
 import { DistributedJob } from './distributedJob';
-import { sleep } from './helpers';
+import { cleanupFilter, sleep } from './helpers';
 import { LocalJob } from './localJob';
 import {
   DistributedJobImplementation,
@@ -22,6 +22,7 @@ export class Scheduler {
   static DEFAULT_LOCK_CHECK_INTERVAL = 60 * 1000; // 1 minute
   static DEFAULT_RETRY_COUNT = 10;
   static DEFAULT_RETRY_DELAY = 60 * 1000; // 1 minute
+  static DEFAULT_CLEANUP_INTERVAL = 60 * 60 * 1000; // 1 hour
 
   readonly client?: MongoClient;
   readonly collection?: Collection<JobDbEntry<any, any, any>>;
@@ -29,6 +30,7 @@ export class Scheduler {
   private localJobs = new Set<LocalJob<any, any>>();
   private stream?: ChangeStream<JobDbEntry<any, any, any>>;
   private hasShutDown = false;
+  private cleanupTimeout?: NodeJS.Timeout;
   private label = `[schummar-job]`;
   private executionListeners = new Set<(execution: JobDbEntry<any, any, any>) => void>();
   private reconnectListeners = new Set<() => void>();
@@ -101,7 +103,42 @@ export class Scheduler {
         },
         unique: true,
       },
+
+      ...(this.options.cleanup
+        ? [
+            {
+              key: { finishedOn: 1 },
+              partialFilterExpression: { finishedOn: { $type: 'date' } },
+            },
+          ]
+        : []),
     ];
+  }
+
+  async cleanup(): Promise<number> {
+    if (!this.collection) throw Error('No db set up!');
+    if (!this.options.cleanup) return 0;
+
+    const { maxAge, states = ['completed', 'error'] } = this.options.cleanup;
+    const res = await this.collection.deleteMany(cleanupFilter(new Date(Date.now() - maxAge), states));
+
+    if (res.deletedCount) this.options.log('info', this.label, 'Cleaned up executions:', res.deletedCount);
+    return res.deletedCount;
+  }
+
+  private scheduleCleanup(delay = 0) {
+    if (!this.options.cleanup || !this.collection || this.hasShutDown || this.cleanupTimeout) {
+      return;
+    }
+
+    this.cleanupTimeout = setTimeout(() => {
+      this.cleanup()
+        .catch((e) => this.options.log('warn', this.label, 'Failed to clean up executions:', e))
+        .finally(() => {
+          delete this.cleanupTimeout;
+          this.scheduleCleanup(this.options.cleanup?.interval ?? Scheduler.DEFAULT_CLEANUP_INTERVAL);
+        });
+    }, delay);
   }
 
   private async watch() {
@@ -246,6 +283,7 @@ export class Scheduler {
     this.distributedJobs.add(job);
     this.hasShutDown = false;
     void this.watch();
+    this.scheduleCleanup();
 
     return job;
   }
@@ -334,6 +372,8 @@ export class Scheduler {
 
   async shutdown(): Promise<void> {
     this.hasShutDown = true;
+    clearTimeout(this.cleanupTimeout);
+    delete this.cleanupTimeout;
     await this.stream?.close();
     await this.clearJobs();
 
