@@ -31,6 +31,7 @@ export class Scheduler {
   private stream?: ChangeStream<JobDbEntry<any, any, any>>;
   private hasShutDown = false;
   private cleanupTimeout?: NodeJS.Timeout;
+  private hasBackfilledFinishedOn = false;
   private label = `[schummar-job]`;
   private executionListeners = new Set<(execution: JobDbEntry<any, any, any>) => void>();
   private reconnectListeners = new Set<() => void>();
@@ -119,11 +120,25 @@ export class Scheduler {
     if (!this.collection) throw Error('No db set up!');
     if (!this.options.cleanup) return 0;
 
+    if (!this.hasBackfilledFinishedOn) {
+      await this.backfillFinishedOn();
+      this.hasBackfilledFinishedOn = true;
+    }
+
     const { maxAge, states = ['completed', 'error'] } = this.options.cleanup;
     const res = await this.collection.deleteMany(cleanupFilter(new Date(Date.now() - maxAge), states));
 
     if (res.deletedCount) this.options.log('info', this.label, 'Cleaned up executions:', res.deletedCount);
     return res.deletedCount;
+  }
+
+  // Older versions left finishedOn null on failed executions. Not indexed, so only once per instance.
+  private async backfillFinishedOn() {
+    const res = await this.collection!.updateMany({ state: 'error', finishedOn: null }, [
+      { $set: { finishedOn: { $ifNull: [{ $toDate: { $toLong: { $last: '$history.t' } } }, '$nextRun'] } } },
+    ]);
+
+    if (res.modifiedCount) this.options.log('info', this.label, 'Backfilled finishedOn on failed executions:', res.modifiedCount);
   }
 
   private scheduleCleanup(delay = 0) {
